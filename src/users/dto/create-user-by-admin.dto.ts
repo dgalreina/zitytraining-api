@@ -8,6 +8,7 @@ import {
   IsDateString,
   ValidateIf,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { Role } from '../users.schema';
 
 export class CreateUserByAdminDto {
@@ -17,6 +18,11 @@ export class CreateUserByAdminDto {
   @IsNotEmpty()
   lastName!: string;
 
+  // Si no se pone fecha de nacimiento, el front manda '' (no la omite);
+  // sin esto, @IsOptional no lo cuela (solo salta en undefined/null) y
+  // @IsDateString lo rechaza como "ISO 8601 inválido" al editar/activar
+  // o desactivar un cliente que nunca tuvo fecha.
+  @Transform(({ value }) => (value === '' ? undefined : value))
   @IsOptional()
   @IsDateString()
   dateOfBirth?: string;
