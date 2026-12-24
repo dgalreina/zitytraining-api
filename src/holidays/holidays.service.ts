@@ -2,7 +2,9 @@ import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Holiday, HolidayOrigin } from './holidays.schema';
+import { Booking } from '../bookings/bookings.schema';
 import { CreateHolidayDto } from './dto/create-holiday.dto';
+import { madridDayWindow } from '../bookings/timezone';
 
 // Solo esta comunidad: el gimnasio está en Valladolid.
 const SUBDIVISION_CODE = 'ES-CL';
@@ -18,7 +20,10 @@ interface OpenHolidaysEntry {
 export class HolidaysService {
   private readonly logger = new Logger(HolidaysService.name);
 
-  constructor(@InjectModel(Holiday.name) private holidayModel: Model<Holiday>) {}
+  constructor(
+    @InjectModel(Holiday.name) private holidayModel: Model<Holiday>,
+    @InjectModel(Booking.name) private bookingModel: Model<Booking>,
+  ) {}
 
   async findByYear(year: number): Promise<Holiday[]> {
     await this.ensureYearSynced(year);
@@ -44,6 +49,21 @@ export class HolidaysService {
     if (!deleted) {
       throw new NotFoundException(`Holiday with id ${id} not found`);
     }
+    await this.unmarkFutureBookings(deleted.date);
+  }
+
+  // Simétrico al "sanado" de BookingsService.ensureHolidaySkipUpToDate: si
+  // se borra un festivo (p.ej. se metió a mano con la fecha equivocada),
+  // las sesiones futuras que se habían marcado solas por caer en él
+  // vuelven a contar. Nunca toca el pasado, igual que al añadirlo.
+  private async unmarkFutureBookings(holidayDate: Date): Promise<void> {
+    const { start, end } = madridDayWindow(holidayDate);
+    const lower = new Date(Math.max(start.getTime(), Date.now()));
+    if (lower >= end) return;
+    await this.bookingModel.updateMany(
+      { startTime: { $gte: lower, $lt: end }, holidaySkip: true },
+      { $set: { holidaySkip: false } },
+    );
   }
 
   // Botón "Actualizar" de la página de gestión: fuerza a volver a pedir

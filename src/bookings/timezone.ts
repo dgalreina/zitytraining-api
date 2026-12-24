@@ -58,3 +58,28 @@ export function formatMadridDateTime(date: Date): string {
     .setLocale('es')
     .toFormat("d 'de' LLLL 'a las' HH:mm");
 }
+
+// Holiday.date se guarda como "AAAA-MM-DDT00:00:00Z" (ver holidays.service):
+// esos componentes son el año/mes/día que se quiso decir (festivo en
+// España), no un instante real a medianoche UTC. Esto traduce un instante
+// real (p.ej. el inicio de una sesión) a esa misma "clave" de día, en hora
+// de Madrid, para compararlo contra Holiday.date con una igualdad exacta.
+// Sin pasar por Madrid, una sesión de madrugada justo tras la medianoche
+// local (23:xx UTC en invierno) caería en el día UTC anterior y no
+// encontraría el festivo que sí le toca.
+export function madridDateKey(date: Date): Date {
+  const madrid = DateTime.fromJSDate(date, { zone: GYM_TIMEZONE });
+  return new Date(Date.UTC(madrid.year, madrid.month - 1, madrid.day));
+}
+
+// La traducción inversa: dada una de esas "claves" de día, la ventana real
+// (en instantes UTC) que cubre ese día en Madrid. No coincide con
+// "medianoche UTC a medianoche UTC": en invierno Madrid va una hora por
+// delante de UTC, en verano dos.
+export function madridDayWindow(dateKey: Date): { start: Date; end: Date } {
+  const start = DateTime.fromObject(
+    { year: dateKey.getUTCFullYear(), month: dateKey.getUTCMonth() + 1, day: dateKey.getUTCDate() },
+    { zone: GYM_TIMEZONE },
+  ).startOf('day');
+  return { start: start.toJSDate(), end: start.plus({ days: 1 }).toJSDate() };
+}

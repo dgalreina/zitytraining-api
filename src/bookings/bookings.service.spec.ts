@@ -38,8 +38,10 @@ function makeBookingModelMock() {
 
 function makeHolidayModelMock(holidayDates: string[] = []) {
   return {
+    // isHoliday compara con una igualdad exacta contra la "clave" de día
+    // (madridDateKey), no con un rango.
     countDocuments: jest.fn().mockImplementation(({ date }: any) => {
-      const day = date.$gte.toISOString().slice(0, 10);
+      const day = date.toISOString().slice(0, 10);
       return Promise.resolve(holidayDates.includes(day) ? 1 : 0);
     }),
   };
@@ -229,6 +231,120 @@ describe('BookingsService.create — weightOverrides al crear (desde el lápiz, 
   });
 });
 
+describe('BookingsService.create — sesión puntual sobre un festivo ya conocido', () => {
+  it('nace marcada con holidaySkip sin necesidad de entrar a marcarla a mano', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.mockImplementation(function (this: any, data: any) {
+      Object.assign(this, data);
+      this.save = jest.fn().mockResolvedValue(this);
+    });
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    const created = await service.create({
+      trainer: 't1',
+      clients: ['c1'],
+      startTime: '2026-12-25T09:00:00.000Z',
+      endTime: '2026-12-25T10:00:00.000Z',
+    } as any);
+
+    expect((created as any).holidaySkip).toBe(true);
+  });
+
+  it('en un día normal, no la marca', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.mockImplementation(function (this: any, data: any) {
+      Object.assign(this, data);
+      this.save = jest.fn().mockResolvedValue(this);
+    });
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    const created = await service.create({
+      trainer: 't1',
+      clients: ['c1'],
+      startTime: '2026-12-28T09:00:00.000Z',
+      endTime: '2026-12-28T10:00:00.000Z',
+    } as any);
+
+    expect((created as any).holidaySkip).toBe(false);
+  });
+});
+
+describe('BookingsService.update — recalcular holidaySkip al mover una sesión (arrastre)', () => {
+  function buildMovableExisting() {
+    return {
+      _id: 'b1',
+      isPrivate: false,
+      trainer: { toString: () => 't1' },
+      clients: ['c1'],
+      series: null,
+      startTime: new Date('2026-12-21T08:00:00.000Z'),
+      endTime: new Date('2026-12-21T09:00:00.000Z'),
+    };
+  }
+
+  it('el arrastre (sin holidaySkip en el payload) la recalcula sola al caer en un festivo', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.findById.mockResolvedValue(buildMovableExisting());
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    await service.update(
+      'b1',
+      { startTime: '2026-12-25T09:00:00.000Z', endTime: '2026-12-25T10:00:00.000Z' } as any,
+      't1',
+    );
+
+    expect(bookingModel.findByIdAndUpdate).toHaveBeenCalledWith(
+      'b1',
+      expect.objectContaining({ holidaySkip: true }),
+      { new: true },
+    );
+  });
+
+  it('una edición que manda holidaySkip explícito no se pisa con el cálculo automático', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.findById.mockResolvedValue(buildMovableExisting());
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    // El admin, a mano, dice que esta sí se dio aunque caiga en festivo.
+    await service.update(
+      'b1',
+      {
+        startTime: '2026-12-25T09:00:00.000Z',
+        endTime: '2026-12-25T10:00:00.000Z',
+        holidaySkip: false,
+      } as any,
+      't1',
+    );
+
+    expect(bookingModel.findByIdAndUpdate).toHaveBeenCalledWith(
+      'b1',
+      expect.objectContaining({ holidaySkip: false }),
+      { new: true },
+    );
+  });
+
+  it('si no cambia de día, no toca holidaySkip', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.findById.mockResolvedValue(buildMovableExisting());
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    await service.update('b1', { notes: 'solo cambio la nota' } as any, 't1');
+
+    const payload = bookingModel.findByIdAndUpdate.mock.calls[0][1];
+    expect(payload).not.toHaveProperty('holidaySkip');
+  });
+});
+
 describe('BookingsService.removeSeriesFrom', () => {
   it('borra esta sesión y las futuras de la serie, y cierra la serie en esa fecha', async () => {
     const bookingModel = makeBookingModelMock();
@@ -289,6 +405,83 @@ describe('BookingsService.removeSeriesFrom', () => {
     await expect(service.removeSeriesFrom('b1', 'otro-usuario')).rejects.toThrow(
       'No puedes borrar una sesión privada de otro usuario',
     );
+  });
+});
+
+describe('BookingsService.ensureHolidaySkipUpToDate (privado) — un festivo añadido después de generar sesiones futuras', () => {
+  it('marca las sesiones futuras de ese día, pero nunca toca las que ya pasaron', async () => {
+    const realNow = Date.now;
+    Date.now = () => new Date('2026-12-24T10:00:00.000Z').getTime();
+    try {
+      const bookingModel = makeBookingModelMock();
+      bookingModel.find.mockReturnValue({
+        populate: () => ({
+          populate: () => ({
+            populate: () => ({ exec: () => Promise.resolve([]) }),
+          }),
+        }),
+      });
+      const seriesModel = makeSeriesModelMock();
+      seriesModel.find.mockResolvedValue([]);
+      const holidayModel = {
+        countDocuments: jest.fn().mockResolvedValue(0),
+        find: jest.fn().mockReturnValue({
+          select: () => ({
+            exec: () => Promise.resolve([{ date: new Date('2027-01-01T00:00:00.000Z') }]),
+          }),
+        }),
+      };
+      const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+      await service.findAllInRange('t1', '2026-12-20T00:00:00.000Z', '2027-01-05T00:00:00.000Z');
+
+      // Enero: Madrid va una hora por delante de UTC (CET), así que la
+      // ventana real del festivo no es medianoche a medianoche UTC.
+      expect(bookingModel.updateMany).toHaveBeenCalledWith(
+        {
+          startTime: {
+            $gte: new Date('2026-12-31T23:00:00.000Z'),
+            $lt: new Date('2027-01-01T23:00:00.000Z'),
+          },
+          holidaySkip: { $ne: true },
+        },
+        { $set: { holidaySkip: true } },
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('un festivo ya pasado del todo (fuera del rango pedido o anterior a hoy) no dispara ninguna corrección', async () => {
+    const realNow = Date.now;
+    Date.now = () => new Date('2026-12-24T10:00:00.000Z').getTime();
+    try {
+      const bookingModel = makeBookingModelMock();
+      bookingModel.find.mockReturnValue({
+        populate: () => ({
+          populate: () => ({
+            populate: () => ({ exec: () => Promise.resolve([]) }),
+          }),
+        }),
+      });
+      const seriesModel = makeSeriesModelMock();
+      seriesModel.find.mockResolvedValue([]);
+      const holidayModel = {
+        countDocuments: jest.fn().mockResolvedValue(0),
+        find: jest.fn().mockReturnValue({
+          select: () => ({ exec: () => Promise.resolve([]) }),
+        }),
+      };
+      const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+      // Pide un mes ya cerrado: ni se molesta en tocar holidaySkip.
+      await service.findAllInRange('t1', '2025-11-01T00:00:00.000Z', '2025-12-01T00:00:00.000Z');
+
+      expect(holidayModel.find).not.toHaveBeenCalled();
+      expect(bookingModel.updateMany).not.toHaveBeenCalled();
+    } finally {
+      Date.now = realNow;
+    }
   });
 });
 
@@ -612,6 +805,7 @@ describe('BookingsService.update — mover "esta y todas las futuras" (arrastrar
             // martes siguiente, 11:00 Madrid
             startTime: new Date('2024-06-11T09:00:00.000Z'),
             endTime: new Date('2024-06-11T10:00:00.000Z'),
+            holidaySkip: false,
           },
         },
       },

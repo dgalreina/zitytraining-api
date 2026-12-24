@@ -11,7 +11,13 @@ import { BookingSeries } from './booking-series.schema';
 import { Holiday } from '../holidays/holidays.schema';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { UpdateBookingDto } from './dto/update-booking.dto';
-import { addWeeksKeepingLocalTime, formatMadridDateTime, shiftKeepingWeekPattern } from './timezone';
+import {
+  addWeeksKeepingLocalTime,
+  formatMadridDateTime,
+  madridDateKey,
+  madridDayWindow,
+  shiftKeepingWeekPattern,
+} from './timezone';
 import { OwedSessionsService } from '../owed-sessions/owed-sessions.service';
 
 // Un solo nivel de populate no basta: dentro del workout hace falta el
@@ -59,6 +65,9 @@ export class BookingsService {
       endTime,
       workout: workoutId || undefined,
       weightOverrides: weightOverridesPayload,
+      // Igual que generateSeriesOccurrences: si ya es festivo al crearla,
+      // nace rayada sin que haga falta entrar a marcarla a mano.
+      holidaySkip: await this.isHoliday(startTime),
     });
     const saved = await created.save();
     if (rest.isDebtSettlement) {
@@ -140,11 +149,46 @@ export class BookingsService {
     await series.save();
   }
 
+  // Compara en hora de Madrid, no en UTC: una sesión de madrugada justo
+  // tras la medianoche local cae, en UTC, en el día de calendario
+  // anterior, y se quedaría sin encontrar su festivo.
   private async isHoliday(date: Date): Promise<boolean> {
-    const dayStart = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
-    const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
-    const count = await this.holidayModel.countDocuments({ date: { $gte: dayStart, $lt: dayEnd } });
+    const count = await this.holidayModel.countDocuments({ date: madridDateKey(date) });
     return count > 0;
+  }
+
+  // Un festivo añadido (a mano o por la API) después de generar sesiones
+  // futuras las deja sin marcar (holidaySkip se fija al crearlas, no se
+  // revisa solo). Se corrige aquí, de pasada al listar, igual que
+  // ensureSeriesGenerated: nunca toca el pasado, para no recalcular un
+  // mes ya cerrado/cuadrado en Contabilidad, solo lo que todavía no ha
+  // pasado dentro del rango pedido.
+  private async ensureHolidaySkipUpToDate(from: string, to: string): Promise<void> {
+    const rangeStart = new Date(Math.max(new Date(from).getTime(), Date.now()));
+    const rangeEnd = new Date(to);
+    if (rangeStart >= rangeEnd) return;
+
+    // Un día de margen a cada lado: Holiday.date es una "clave" de día,
+    // no un instante (ver madridDateKey/madridDayWindow), así que su
+    // ventana real en Madrid puede caer justo al otro lado de rangeStart
+    // o rangeEnd en UTC.
+    const margin = 24 * 60 * 60 * 1000;
+    const holidays = await this.holidayModel
+      .find({ date: { $gte: new Date(rangeStart.getTime() - margin), $lt: new Date(rangeEnd.getTime() + margin) } })
+      .select('date')
+      .exec();
+    if (holidays.length === 0) return;
+
+    for (const h of holidays) {
+      const { start: hDayStart, end: hDayEnd } = madridDayWindow(h.date);
+      const lower = new Date(Math.max(hDayStart.getTime(), rangeStart.getTime()));
+      const upper = new Date(Math.min(hDayEnd.getTime(), rangeEnd.getTime()));
+      if (lower >= upper) continue;
+      await this.bookingModel.updateMany(
+        { startTime: { $gte: lower, $lt: upper }, holidaySkip: { $ne: true } },
+        { $set: { holidaySkip: true } },
+      );
+    }
   }
 
   // Se llama de pasada al listar (mismo estilo que resolveExpiredPunctualPlans
@@ -175,6 +219,7 @@ export class BookingsService {
     to: string,
   ): Promise<Booking[]> {
     await this.ensureSeriesGenerated({ trainer: trainerId }, to);
+    await this.ensureHolidaySkipUpToDate(from, to);
     const query: Record<string, unknown> = {
       trainer: trainerId,
       startTime: { $lt: new Date(to) },
@@ -205,6 +250,7 @@ export class BookingsService {
   ): Promise<Booking[]> {
     if (trainerIds.length === 0) return [];
     await this.ensureSeriesGenerated({ trainer: { $in: trainerIds } }, to);
+    await this.ensureHolidaySkipUpToDate(from, to);
     return this.bookingModel
       .find({
         trainer: { $in: trainerIds },
@@ -224,6 +270,7 @@ export class BookingsService {
     to: string,
   ): Promise<Booking[]> {
     await this.ensureSeriesGenerated({ clients: clientId }, to);
+    await this.ensureHolidaySkipUpToDate(from, to);
     return this.bookingModel
       .find({
         clients: clientId,
@@ -249,6 +296,7 @@ export class BookingsService {
   ): Promise<Booking[]> {
     if (clientIds.length === 0) return [];
     await this.ensureSeriesGenerated({ clients: { $in: clientIds } }, to);
+    await this.ensureHolidaySkipUpToDate(from, to);
     return this.bookingModel
       .find({
         clients: { $in: clientIds },
@@ -266,6 +314,7 @@ export class BookingsService {
     to: string,
   ): Promise<Booking[]> {
     await this.ensureSeriesGenerated({}, to);
+    await this.ensureHolidaySkipUpToDate(from, to);
     return this.bookingModel
       .find({
         startTime: { $lt: new Date(to) },
@@ -307,6 +356,14 @@ export class BookingsService {
     const updatePayload: Record<string, unknown> = { ...rest, startTime, endTime };
     if (workoutId !== undefined) {
       updatePayload.workout = workoutId;
+    }
+
+    // El arrastre en el calendario solo manda startTime/endTime (nunca
+    // holidaySkip): si cambia de día hay que recalcularlo contra los
+    // festivos actuales. Si lo manda explícito (el formulario de editar
+    // sí lo hace siempre) es una decisión a mano del admin, no se toca.
+    if (data.startTime !== undefined && data.holidaySkip === undefined) {
+      updatePayload.holidaySkip = await this.isHoliday(startTime);
     }
 
     // exerciseId (DTO) -> exercise (schema). undefined = no tocar.
@@ -411,18 +468,21 @@ export class BookingsService {
           _id: { $ne: id },
         });
         if (futureBookings.length > 0) {
-          await this.bookingModel.bulkWrite(
-            futureBookings.map((b) => {
+          // Cambian de día: el festivo en el que caían antes ya no pinta
+          // nada, hay que recalcularlo contra el día nuevo de cada una.
+          const ops = await Promise.all(
+            futureBookings.map(async (b) => {
               const newStart = shiftKeepingWeekPattern(b.startTime, existing.startTime, startTime);
               const newEnd = new Date(newStart.getTime() + (b.endTime.getTime() - b.startTime.getTime()));
               return {
                 updateOne: {
                   filter: { _id: b._id },
-                  update: { startTime: newStart, endTime: newEnd },
+                  update: { startTime: newStart, endTime: newEnd, holidaySkip: await this.isHoliday(newStart) },
                 },
               };
             }),
           );
+          await this.bookingModel.bulkWrite(ops);
         }
         series.generatedUntil = shiftKeepingWeekPattern(series.generatedUntil, existing.startTime, startTime);
         await series.save();
