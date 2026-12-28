@@ -488,3 +488,31 @@ describe('AccountingService.buildClientMonth — sesión que recupera una clase 
     });
   });
 });
+
+describe('AccountingService.buildClientMonth — una sesión de madrugada se cuenta en su día de Madrid, no en el de UTC', () => {
+  it('una sesión a las 00:30 de Madrid (23:30 UTC el día anterior, CET) cuenta para el día 2, no para el 1', () => {
+    const service = makeService();
+    const monthStart = new Date(Date.UTC(2025, 0, 1)); // enero 2025
+    const monthEndExclusive = new Date(Date.UTC(2025, 1, 1));
+    const daysInMonth = 31;
+    const purchase = makePurchase({
+      activatedAt: new Date(Date.UTC(2024, 11, 1)),
+      price: 120,
+    });
+    // 1 de enero 23:30 UTC = 2 de enero 00:30 en Madrid (CET, UTC+1).
+    const booking = { startTime: new Date(Date.UTC(2025, 0, 1, 23, 30)), holidaySkip: false } as unknown as Booking;
+
+    const result: any = (service as any).buildClientMonth(
+      makeClient(),
+      monthStart,
+      monthEndExclusive,
+      daysInMonth,
+      [purchase],
+      [booking],
+      null,
+    );
+
+    expect(result.days.find((d: any) => d.day === 1)).toMatchObject({ hasClass: false });
+    expect(result.days.find((d: any) => d.day === 2)).toMatchObject({ hasClass: true });
+  });
+});

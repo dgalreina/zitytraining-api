@@ -7,6 +7,7 @@ import { User, Role, UserStatus } from '../users/users.schema';
 import { Purchase, PurchaseStatus, PurchaseType, FinalMonthBilling } from '../purchases/purchases.schema';
 import { BookingsService } from '../bookings/bookings.service';
 import { Booking, BookingStatus } from '../bookings/bookings.schema';
+import { madridDateKey } from '../bookings/timezone';
 
 // De dónde sale el importe de un tramo: el precio del plan entero, el
 // precio del plan entero más las sesiones de más que no entraban en su
@@ -198,7 +199,9 @@ export class AccountingService {
 
     const days = Array.from({ length: daysInMonth }, (_, i) => {
       const day = i + 1;
-      const dayBookings = realBookings.filter((b) => b.startTime.getUTCDate() === day);
+      // Madrid no va en UTC: una sesión de madrugada puede caer, en UTC,
+      // en el día de calendario anterior (ver isHoliday en bookings).
+      const dayBookings = realBookings.filter((b) => madridDateKey(b.startTime).getUTCDate() === day);
       return {
         day,
         hasClass: dayBookings.some(
@@ -218,7 +221,7 @@ export class AccountingService {
 
     function sessionsInRange(fromDay: number, toDay: number): number {
       return realBookings.filter((b) => {
-        const d = b.startTime.getUTCDate();
+        const d = madridDateKey(b.startTime).getUTCDate();
         return !b.holidaySkip && !isDebtSettled(b) && d >= fromDay && d <= toDay;
       }).length;
     }
