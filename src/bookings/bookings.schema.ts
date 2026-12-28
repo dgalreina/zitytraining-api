@@ -62,6 +62,13 @@ export class Booking extends Document {
   @Prop({ type: Boolean, default: false })
   holidaySkip!: boolean;
 
+  // true cuando holidaySkip viene de una decisión explícita del admin
+  // (formulario de editar) que contradice el cálculo automático: el
+  // auto-heal de ensureHolidaySkipUpToDate/applyTimeToSeries no debe
+  // pisarla la próxima vez que se liste o se mueva la serie.
+  @Prop({ type: Boolean, default: false })
+  holidaySkipManual!: boolean;
+
   // Esta sesión recupera una clase debida: no cuenta en Contabilidad para
   // NINGUNO de sus clientes (si se cancela o se da, es para todo el
   // grupo, no para uno suelto). Al ponerse (crear o editar), se da por

@@ -162,7 +162,8 @@ export class BookingsService {
   // revisa solo). Se corrige aquí, de pasada al listar, igual que
   // ensureSeriesGenerated: nunca toca el pasado, para no recalcular un
   // mes ya cerrado/cuadrado en Contabilidad, solo lo que todavía no ha
-  // pasado dentro del rango pedido.
+  // pasado dentro del rango pedido; tampoco toca una que el admin ya
+  // haya decidido a mano (holidaySkipManual).
   private async ensureHolidaySkipUpToDate(from: string, to: string): Promise<void> {
     const rangeStart = new Date(Math.max(new Date(from).getTime(), Date.now()));
     const rangeEnd = new Date(to);
@@ -185,7 +186,7 @@ export class BookingsService {
       const upper = new Date(Math.min(hDayEnd.getTime(), rangeEnd.getTime()));
       if (lower >= upper) continue;
       await this.bookingModel.updateMany(
-        { startTime: { $gte: lower, $lt: upper }, holidaySkip: { $ne: true } },
+        { startTime: { $gte: lower, $lt: upper }, holidaySkip: { $ne: true }, holidaySkipManual: { $ne: true } },
         { $set: { holidaySkip: true } },
       );
     }
@@ -360,10 +361,16 @@ export class BookingsService {
 
     // El arrastre en el calendario solo manda startTime/endTime (nunca
     // holidaySkip): si cambia de día hay que recalcularlo contra los
-    // festivos actuales. Si lo manda explícito (el formulario de editar
-    // sí lo hace siempre) es una decisión a mano del admin, no se toca.
+    // festivos actuales.
     if (data.startTime !== undefined && data.holidaySkip === undefined) {
       updatePayload.holidaySkip = await this.isHoliday(startTime);
+      updatePayload.holidaySkipManual = false;
+    } else if (data.holidaySkip !== undefined) {
+      // El formulario de editar sí lo manda siempre, pero solo es una
+      // decisión a mano de verdad cuando contradice el festivo real: si
+      // coincide con el cálculo automático no hay nada que proteger, y
+      // así el auto-heal sigue pudiendo corregirla si hiciera falta.
+      updatePayload.holidaySkipManual = data.holidaySkip !== (await this.isHoliday(startTime));
     }
 
     // exerciseId (DTO) -> exercise (schema). undefined = no tocar.
@@ -470,16 +477,17 @@ export class BookingsService {
         if (futureBookings.length > 0) {
           // Cambian de día: el festivo en el que caían antes ya no pinta
           // nada, hay que recalcularlo contra el día nuevo de cada una.
+          // Salvo que el admin ya la hubiera decidido a mano (holidaySkipManual):
+          // esa no se toca.
           const ops = await Promise.all(
             futureBookings.map(async (b) => {
               const newStart = shiftKeepingWeekPattern(b.startTime, existing.startTime, startTime);
               const newEnd = new Date(newStart.getTime() + (b.endTime.getTime() - b.startTime.getTime()));
-              return {
-                updateOne: {
-                  filter: { _id: b._id },
-                  update: { startTime: newStart, endTime: newEnd, holidaySkip: await this.isHoliday(newStart) },
-                },
-              };
+              const update: Record<string, unknown> = { startTime: newStart, endTime: newEnd };
+              if (!b.holidaySkipManual) {
+                update.holidaySkip = await this.isHoliday(newStart);
+              }
+              return { updateOne: { filter: { _id: b._id }, update } };
             }),
           );
           await this.bookingModel.bulkWrite(ops);

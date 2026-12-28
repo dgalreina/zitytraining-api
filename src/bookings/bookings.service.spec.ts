@@ -326,7 +326,31 @@ describe('BookingsService.update — recalcular holidaySkip al mover una sesión
 
     expect(bookingModel.findByIdAndUpdate).toHaveBeenCalledWith(
       'b1',
-      expect.objectContaining({ holidaySkip: false }),
+      expect.objectContaining({ holidaySkip: false, holidaySkipManual: true }),
+      { new: true },
+    );
+  });
+
+  it('una edición que manda holidaySkip explícito, pero coincide con el cálculo automático, no se marca como decisión manual', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock(['2026-12-25']);
+    bookingModel.findById.mockResolvedValue(buildMovableExisting());
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    await service.update(
+      'b1',
+      {
+        startTime: '2026-12-25T09:00:00.000Z',
+        endTime: '2026-12-25T10:00:00.000Z',
+        holidaySkip: true,
+      } as any,
+      't1',
+    );
+
+    expect(bookingModel.findByIdAndUpdate).toHaveBeenCalledWith(
+      'b1',
+      expect.objectContaining({ holidaySkip: true, holidaySkipManual: false }),
       { new: true },
     );
   });
@@ -444,6 +468,7 @@ describe('BookingsService.ensureHolidaySkipUpToDate (privado) — un festivo añ
             $lt: new Date('2027-01-01T23:00:00.000Z'),
           },
           holidaySkip: { $ne: true },
+          holidaySkipManual: { $ne: true },
         },
         { $set: { holidaySkip: true } },
       );
@@ -812,6 +837,54 @@ describe('BookingsService.update — mover "esta y todas las futuras" (arrastrar
     ]);
     expect(serieDoc.generatedUntil).toEqual(new Date('2024-11-26T10:00:00.000Z'));
     expect(serieDoc.save).toHaveBeenCalled();
+  });
+
+  it('con applyTimeToSeries, no pisa holidaySkip en una sesión futura que el admin ya decidió a mano', async () => {
+    const bookingModel = makeBookingModelMock();
+    const seriesModel = makeSeriesModelMock();
+    const holidayModel = makeHolidayModelMock();
+    const existing: any = buildExisting();
+    bookingModel.findById.mockResolvedValue(existing);
+
+    // El admin ya dijo a mano que esta sí contó, aunque el cálculo
+    // automático para el día nuevo diría que no.
+    const futura: any = {
+      _id: 'b2',
+      startTime: new Date('2024-06-10T08:00:00.000Z'),
+      endTime: new Date('2024-06-10T09:00:00.000Z'),
+      holidaySkipManual: true,
+    };
+    bookingModel.find.mockResolvedValue([futura]);
+
+    const serieDoc: any = {
+      generatedUntil: new Date('2024-11-25T08:00:00.000Z'),
+      save: jest.fn().mockResolvedValue(undefined),
+    };
+    seriesModel.findById.mockResolvedValue(serieDoc);
+
+    const service = new BookingsService(bookingModel, seriesModel, holidayModel as any, owedSessionsMock as any);
+
+    await service.update(
+      'b1',
+      {
+        startTime: '2024-06-04T09:00:00.000Z',
+        endTime: '2024-06-04T10:00:00.000Z',
+        applyTimeToSeries: true,
+      } as any,
+      't1',
+    );
+
+    expect(bookingModel.bulkWrite).toHaveBeenCalledWith([
+      {
+        updateOne: {
+          filter: { _id: 'b2' },
+          update: {
+            startTime: new Date('2024-06-11T09:00:00.000Z'),
+            endTime: new Date('2024-06-11T10:00:00.000Z'),
+          },
+        },
+      },
+    ]);
   });
 
   it('sin applyTimeToSeries, mover la sesión no toca a las demás de la serie', async () => {
